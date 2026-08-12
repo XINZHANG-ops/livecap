@@ -118,6 +118,24 @@ func isSpeakable(_ s: String) -> Bool {
     s.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil || $0.properties.isIdeographic }
 }
 
+/// Marks that close a clause. Where a translation is cut into speakable
+/// chunks, and — at the head of an utterance — the leftover of the one before.
+let clauseTerminators: Set<Character> = ["。", "，", "！", "？", "；", "…", ".", ",", "!", "?", ";"]
+
+/// Drops the terminator an utterance inherits from the one before it.
+///
+/// Ending an utterance early, whether VAD forces it or the endpointer decides
+/// on its own, leaves the closing mark of the sentence just finished at the
+/// head of the next result. It reads as ". so how's the weather today?", and
+/// the translator faithfully carries the stray mark into the output as well.
+func trimLeadingTerminators(_ s: String) -> String {
+    var out = Substring(s)
+    while let c = out.first, c.isWhitespace || clauseTerminators.contains(c) {
+        out = out.dropFirst()
+    }
+    return String(out)
+}
+
 // MARK: - Language identification
 //
 // Both tracks transcribe every utterance and the wrong one produces phonetic
@@ -808,7 +826,7 @@ final class LiveCapEngine: ObservableObject {
     }
 
     private func handle(_ r: (lang: Lang, text: String, confidence: Double, final: Bool, audioEnd: Double)) {
-        let text = r.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = trimLeadingTerminators(r.text).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
 
         // Both tracks finalize the same audio, the loser a beat later. Clearing
@@ -1189,11 +1207,10 @@ actor Refiner {
     /// Short fragments are held back so the synthesizer is not handed a lone
     /// comma-sized scrap that breaks the prosody.
     nonisolated static func clauseEnd(in s: String) -> String.Index? {
-        let stops: Set<Character> = ["。", "，", "！", "？", "；", ".", ",", "!", "?", ";"]
         var count = 0
         for i in s.indices {
             count += 1
-            if stops.contains(s[i]), count >= 8 {
+            if clauseTerminators.contains(s[i]), count >= 8 {
                 return s.index(after: i)
             }
         }

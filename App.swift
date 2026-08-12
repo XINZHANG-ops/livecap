@@ -520,6 +520,19 @@ struct Main {
         assert(exclusiveScriptCount("anything at all", of: .en) == 0)
         print("✓ exclusiveScriptCount")
 
+        // Verbatim from a caption: the previous sentence's full stop rode along
+        // at the head of the next utterance.
+        assert(trimLeadingTerminators(". so how's the weather today?") == "so how's the weather today?")
+        assert(trimLeadingTerminators("，团队需要检查仪表板") == "团队需要检查仪表板")
+        assert(trimLeadingTerminators("......，立即回滚") == "立即回滚")
+        assert(trimLeadingTerminators("  ,  hello") == "hello")
+        // Terminators only at the head, and only terminators — a sentence that
+        // genuinely ends in one keeps it, and an opening quote is not debris.
+        assert(trimLeadingTerminators("Wie geht's?") == "Wie geht's?")
+        assert(trimLeadingTerminators("「你好」") == "「你好」")
+        assert(trimLeadingTerminators("") == "" && trimLeadingTerminators("。。。") == "")
+        print("✓ trimLeadingTerminators")
+
         // Each case is (spoken language, what the a-track emitted, what the
         // b-track emitted). The cross-script strings are verbatim transcriber
         // output captured while benchmarking; the rest follow the same shape,
