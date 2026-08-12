@@ -65,6 +65,7 @@ struct CaptionView: View {
         ZStack(alignment: .topTrailing) {
             captions.allowsHitTesting(false)
             HStack(spacing: 8) {
+                if engine.pushToTalk { micLight }
                 pairSwitch
                 Button {
                     NSApplication.shared.terminate(nil)
@@ -75,11 +76,22 @@ struct CaptionView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .help("退出 LiveCap")
+                .help("Quit LiveCap")
                 .onHover { hoveringClose = $0 }
             }
             .padding(10)
         }
+    }
+
+    /// Whether the microphone is actually open. Without this the app is
+    /// indistinguishable from broken while the key is up — it is supposed to
+    /// ignore you, but nothing says so.
+    private var micLight: some View {
+        Image(systemName: engine.keyHeld ? "mic.fill" : "mic.slash.fill")
+            .font(.system(size: 11, weight: .bold))
+            .foregroundStyle(engine.keyHeld ? .red : .white.opacity(0.3))
+            .help(engine.keyHeld ? "Listening" : "Hold right ⌥ to talk")
+            .animation(.easeOut(duration: 0.1), value: engine.keyHeld)
     }
 
     /// Two menus rather than one list of every combination: seven languages is
@@ -118,7 +130,7 @@ struct CaptionView: View {
         .menuStyle(.borderlessButton)
         .menuIndicator(.hidden)
         .fixedSize()
-        .help("切换语言")
+        .help("Switch languages")
     }
 
     private var captions: some View {
@@ -128,8 +140,12 @@ struct CaptionView: View {
             }
             if !engine.current.source.isEmpty {
                 row(engine.current, dim: false)
+            } else if let note = engine.note {
+                Text(note)
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(.orange.opacity(0.9))
             } else if engine.history.isEmpty {
-                Text(engine.status)
+                Text(engine.pushToTalk ? "Hold right ⌥ to talk" : engine.status)
                     .font(.system(size: 15, weight: .medium, design: .rounded))
                     .foregroundStyle(.white.opacity(0.55))
             }
@@ -188,12 +204,99 @@ struct CaptionView: View {
     }
 }
 
+/// The GUI has no console, so anything worth diagnosing later goes to the log
+/// `lc` redirects. Unbuffered, because the interesting cases end in a crash.
+func log(_ message: String) {
+    FileHandle.standardError.write("[livecap] \(message)\n".data(using: .utf8)!)
+}
+
+// MARK: - Push to talk
+
+/// Watches the right Option key everywhere, and reports it held or released.
+///
+/// A modifier rather than a letter because a global monitor can observe but
+/// not swallow: any printable key would still reach whatever app has focus, so
+/// holding space to talk would also type into the meeting chat. Holding a lone
+/// modifier types nothing anywhere, so nothing has to be swallowed. The right
+/// one specifically, leaving the left free for the characters it composes.
+@MainActor
+final class PushToTalk {
+    /// NX_DEVICERALTKEYMASK. `.option` is set by either key, and only these
+    /// device-specific bits say which one.
+    private static let rightOptionMask: UInt = 0x040
+
+    private var monitors: [Any] = []
+    private var trustPoll: Timer?
+    private let onChange: (Bool) -> Void
+
+    /// Keyboard monitoring is gated on Accessibility, which the user grants in
+    /// System Settings. Until then the key is invisible to us.
+    static var trusted: Bool { AXIsProcessTrusted() }
+
+    @discardableResult
+    static func requestTrust() -> Bool {
+        let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+        return AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+    }
+
+    init(onChange: @escaping (Bool) -> Void) {
+        self.onChange = onChange
+    }
+
+    /// Begins watching once Accessibility is granted, waiting for it if need
+    /// be — the grant lands while the app is running and nothing tells us.
+    func start(whenReady: @escaping () -> Void) {
+        guard PushToTalk.trusted else {
+            PushToTalk.requestTrust()
+            trustPoll?.invalidate()
+            trustPoll = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] t in
+                MainActor.assumeIsolated {
+                    guard PushToTalk.trusted else { return }
+                    t.invalidate()
+                    self?.attach()
+                    whenReady()
+                }
+            }
+            return
+        }
+        attach()
+        whenReady()
+    }
+
+    private func attach() {
+        stop()
+        let trace = ProcessInfo.processInfo.environment["LIVECAP_TRACE"] != nil
+        var last: Bool?
+        let report: (NSEvent) -> Void = { [weak self] e in
+            let held = e.modifierFlags.rawValue & PushToTalk.rightOptionMask != 0
+            if trace, held != last { log("right ⌥ \(held ? "down" : "up")"); last = held }
+            self?.onChange(held)
+        }
+        if let g = NSEvent.addGlobalMonitorForEvents(matching: [.flagsChanged], handler: report) {
+            monitors.append(g)
+        }
+        // The global monitor is silent while our own window is frontmost, so
+        // the key would go dead exactly when the panel was clicked.
+        if let l = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged], handler: {
+            report($0); return $0
+        }) {
+            monitors.append(l)
+        }
+    }
+
+    func stop() {
+        monitors.forEach(NSEvent.removeMonitor)
+        monitors.removeAll()
+    }
+}
+
 // MARK: - App
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     let engine = LiveCapEngine()
     private var panel: CaptionPanel?
+    private var ptt: PushToTalk?
 
     func applicationDidFinishLaunching(_ note: Notification) {
         let host = NSHostingView(rootView: CaptionView(engine: engine))
@@ -201,9 +304,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.orderFrontRegardless()
         self.panel = panel
         Task { await engine.start() }
+
+        let ptt = PushToTalk { [weak self] held in self?.engine.setKeyHeld(held) }
+        self.ptt = ptt
+        if engine.pushToTalk, !PushToTalk.trusted {
+            // Leaving push-to-talk on without the key would gate the microphone
+            // shut with no way to open it, which looks exactly like a crash.
+            engine.pushToTalk = false
+            engine.note = "Push-to-talk needs Accessibility permission — it turns on by itself once granted"
+        }
+        log("push-to-talk: \(engine.pushToTalk ? "on" : "off"), accessibility: \(PushToTalk.trusted ? "granted" : "NOT granted")")
+        ptt.start { [weak self] in
+            guard let self else { return }
+            self.engine.note = nil
+            self.engine.pushToTalk = UserDefaults.standard.object(forKey: LiveCapEngine.pttKey) as? Bool ?? true
+            log("push-to-talk armed on right ⌥")
+        }
     }
 
     func applicationWillTerminate(_ note: Notification) {
+        ptt?.stop()
         let engine = self.engine
         Task { await engine.stop() }
     }
@@ -236,6 +356,17 @@ struct LiveCapApp: App {
                 set: {
                     delegate.engine.speechEnabled = $0
                     if !$0 { delegate.engine.speaker.stop() }
+                }
+            ))
+            Toggle("Hold right ⌥ to talk", isOn: Binding(
+                get: { delegate.engine.pushToTalk },
+                set: { on in
+                    if on, !PushToTalk.trusted {
+                        PushToTalk.requestTrust()
+                        delegate.engine.note = "Push-to-talk needs Accessibility permission — it turns on by itself once granted"
+                        return
+                    }
+                    delegate.engine.pushToTalk = on
                 }
             ))
             Toggle("停顿即断句（中文必需）", isOn: Binding(
@@ -455,6 +586,7 @@ struct Main {
         let engine = LiveCapEngine()
         engine.speechEnabled = false
         engine.refineEnabled = false
+        engine.pushToTalk = false
         let ready = Box()
         Task { await engine.start(); ready.value = true }
         guard pump(until: ready, seconds: 60), engine.status == "listening" else {
@@ -477,10 +609,29 @@ struct Main {
         }
         assert(UserDefaults.standard.string(forKey: LiveCapEngine.pairKey) == LangPair.default.encoded,
                "the chosen pair must survive a restart")
+        print("✓ pair switch")
+
+        // Getting this backwards produces one of the only two truly bad
+        // outcomes this app has: a microphone that never opens, or one that
+        // records the whole room. Both are silent failures.
+        assert(engine.micOpen, "push-to-talk off means the tap stays open")
+        engine.pushToTalk = true
+        assert(!engine.micOpen, "the tap must be shut before the key goes down")
+        engine.setKeyHeld(true)
+        assert(engine.micOpen, "holding the key must open the tap")
+        engine.setKeyHeld(false)
+        assert(!engine.micOpen, "releasing must shut it again")
+        // Releasing the key while the synthesizer is mid-sentence must not
+        // hand the microphone back to it — that is the feedback loop.
+        engine.setKeyHeld(true)
+        engine.pushToTalk = false
+        assert(engine.micOpen, "turning the mode off must not leave the tap stuck shut")
+        engine.setKeyHeld(false)
+        assert(engine.micOpen, "the key is irrelevant once the mode is off")
+        print("✓ mic gate")
         let stopped = Box()
         Task { await engine.stop(); stopped.value = true }
         _ = pump(until: stopped, seconds: 15)
-        print("✓ pair switch")
 
 
         let parsed = Refiner.readDotenv(Refiner.dotenvPath)
@@ -576,6 +727,9 @@ struct Main {
         let engine = LiveCapEngine()
         engine.refineEnabled = !CommandLine.arguments.contains("--no-refine")
         engine.speechEnabled = !CommandLine.arguments.contains("--no-speak")
+        // Nothing here watches the keyboard, so leaving push-to-talk on would
+        // hold the tap shut for the whole run.
+        engine.pushToTalk = false
 
         Task { @MainActor in
             await engine.start(replaying: path)

@@ -524,6 +524,9 @@ final class LiveCapEngine: ObservableObject {
     @Published private(set) var current = Caption(source: "", target: "", badge: "…", final: false)
     @Published private(set) var history: [Caption] = []
     @Published private(set) var status = "starting…"
+    /// Something the user has to act on, as opposed to what the engine is
+    /// doing. Outlives `status`, which changes on its own.
+    @Published var note: String?
     @Published var refineEnabled = true
     @Published var speechEnabled = true
     /// Off by default: waiting for the refined wording costs about a second of
@@ -537,6 +540,25 @@ final class LiveCapEngine: ObservableObject {
     /// translation daemon with the committed line, so leaving it on costs the
     /// commit real latency.
     @Published var volatileTranslation = ProcessInfo.processInfo.environment["LIVECAP_NOVOLTRANS"] == nil
+    /// Push-to-talk: the tap stays shut unless the key is held. The only
+    /// dependable way to keep room noise, keyboard clatter and other people's
+    /// voices out of the transcript — VAD can only guess at what is speech,
+    /// while a held key is a statement of intent.
+    ///
+    /// Driven from the input layer, which owns the keyboard. Nothing drives it
+    /// in headless runs, so they must turn it off or go deaf.
+    @Published var pushToTalk = UserDefaults.standard.object(forKey: LiveCapEngine.pttKey) as? Bool ?? true {
+        didSet {
+            UserDefaults.standard.set(pushToTalk, forKey: LiveCapEngine.pttKey)
+            applyMicGate()
+        }
+    }
+    @Published private(set) var keyHeld = false
+    static let pttKey = "livecap.pushToTalk"
+    /// The synthesizer's own output, gated out so the translation coming from
+    /// the speakers is not transcribed straight back in.
+    private var ttsActive = false
+
     /// On, because Chinese needs it: the zh endpointer will run an entire
     /// paragraph together and emit nothing for ten seconds, while the English
     /// one closes at each sentence. Forcing the cut costs the odd duplicated
@@ -724,6 +746,7 @@ final class LiveCapEngine: ObservableObject {
         try mic.start()
         self.mic = mic
         self.micFormat = format
+        applyMicGate()
     }
 
     /// Feeds every track and watches the level, so a pause can force the final
@@ -877,9 +900,56 @@ final class LiveCapEngine: ObservableObject {
 
     // MARK: Speech output
 
+    /// Whether the tap is passing audio. Two independent things close it — the
+    /// talk key and the synthesizer's own voice — so neither may write `muted`
+    /// directly, or whichever finished last would reopen the microphone on the
+    /// other's behalf.
+    var micOpen: Bool { !ttsActive && (!pushToTalk || keyHeld) }
+
+    private func applyMicGate() {
+        let open = micOpen
+        mic?.muted = !open
+        // The transcriber's clock only runs while the tap is open, so wall time
+        // and audio time drift apart by exactly however long it stayed shut.
+        // Latency is measured between the two, and without this every figure
+        // after the first gap carries the whole gap. Push-to-talk puts a gap
+        // before every single utterance; muting for the synthesizer always did.
+        if open, let since = closedSince {
+            audioClockStart = audioClockStart?.addingTimeInterval(Date().timeIntervalSince(since))
+            closedSince = nil
+        } else if !open, closedSince == nil {
+            closedSince = Date()
+        }
+    }
+    private var closedSince: Date?
+
+    /// Called by the input layer as the talk key goes down and up.
+    func setKeyHeld(_ held: Bool) {
+        guard held != keyHeld else { return }
+        keyHeld = held
+        applyMicGate()
+        guard pushToTalk else { return }
+
+        if held {
+            // Whatever the transcribers half-heard before the key went down
+            // was not addressed to them.
+            latest.removeAll()
+            lastSourceTranslated = ""
+            quietSince = nil
+            speaking = false
+        } else if !current.source.isEmpty {
+            // Release is a better endpoint than any amount of listening for
+            // silence: the user has said they are done. Cuts out both the VAD
+            // hold and the endpointer's own wait. Finalizing an empty stream
+            // is what produced stray one-word fragments, hence the guard.
+            for t in tracks.values { Task { await t.finalizeNow() } }
+        }
+    }
+
     private func speak(_ text: String, in lang: Lang) {
         guard speechEnabled, !text.isEmpty else { return }
-        mic?.muted = true
+        ttsActive = true
+        applyMicGate()
         speaker.speak(text, lang: lang) { [weak self] in
             Task { @MainActor in
                 // Short tail so the room's decay of the last syllable is not
@@ -891,7 +961,8 @@ final class LiveCapEngine: ObservableObject {
     }
 
     private func reopenMic() {
-        mic?.muted = false
+        ttsActive = false
+        applyMicGate()
         // Anything the transcribers half-heard around the gate belongs to the
         // synthesizer, not to the user.
         latest.removeAll()
@@ -948,7 +1019,7 @@ final class LiveCapEngine: ObservableObject {
                 voicing = true
                 audioStarted = true
                 markLatency(text)
-                mic?.muted = true
+                ttsActive = true; applyMicGate()
                 speaker.beginQueue { [weak self] in
                     Task { @MainActor in
                         try? await Task.sleep(for: .milliseconds(250))

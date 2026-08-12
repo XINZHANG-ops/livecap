@@ -18,6 +18,7 @@ Persian/Farsi is **not** supported and cannot be added the same way — Apple sh
 - **Language detection** — non-Latin script is decisive when the pair spans scripts; between two Latin-script languages (English↔German) `NLLanguageRecognizer` judges each track's hypothesis, sticky when the evidence is thin
 - **On-device translation** — Apple `TranslationSession` for the fast path
 - **LLM refinement** — optional Gemini 2.5 Flash Lite via a gateway API for better quality; raced against the local path, first result wins
+- **Push to talk** — the mic tap is gated on the right ⌥ key, so nothing is transcribed unless you meant it
 - **VAD** — energy-based voice activity detection forces early finalization. Required for Chinese and German, whose endpointers will run a whole paragraph together
 - **TTS** — `AVSpeechSynthesizer` reads each translated clause as it arrives
 
@@ -48,6 +49,14 @@ That compiles both Swift files, bundles `LiveCap.app`, and ad-hoc codesigns it. 
 ```
 
 A floating subtitle window appears near the bottom of your screen.
+
+**Push to talk** — hold the **right ⌥ Option** key while you speak; release when you are done. The microphone is shut the rest of the time, so room noise, typing and other people never reach the transcript. Releasing the key also commits the sentence immediately, which is faster than waiting for silence to be detected.
+
+The indicator in the corner of the caption window shows whether the mic is open. Turn the mode off from the menu bar if you would rather it listen continuously.
+
+macOS will ask for **Accessibility** permission the first time — it is needed to see the key while another app is focused. Grant it in System Settings → Privacy & Security → Accessibility; the app picks it up within a couple of seconds, no restart. Until then it stays in continuous mode rather than gating a microphone you have no way to open.
+
+> Right Option rather than the spacebar on purpose. A global key monitor can observe but not swallow, so a printable key would still type into whatever app has focus — holding space to talk would also spray spaces into the meeting chat. Holding a lone modifier types nothing, and the left ⌥ stays free for composing characters.
 
 **Switching languages** — click either badge in the corner of the caption window (`EN ⇄ 中`) and pick a language for that side. The choice is remembered across restarts. The same menu is in the menu bar icon.
 
@@ -150,6 +159,10 @@ sudo softwareupdate --install "Command Line Tools for Xcode 26.5-26.5"
 ```
 
 **Chinese or German endpointing is slow** — VAD is on by default (500 ms silence, RMS threshold 0.012) precisely because those endpointers will otherwise run a whole paragraph together. If you find it cuts you off mid-word, raise `silenceHold` or `silenceThreshold` in `LiveCapEngine`.
+
+**Nothing is transcribed at all** — push-to-talk is on by default. Hold the right ⌥ key, or turn the mode off in the menu bar. `/tmp/livecap.log` says on startup whether it is armed and whether Accessibility was granted.
+
+**The key stopped working after a rebuild** — ad-hoc code signing gives the binary a new identity each build, and Accessibility grants are tied to that identity. Remove LiveCap from System Settings → Privacy & Security → Accessibility and add it again.
 
 **A language is missing from the menu** — only languages with a transcriber, a translation model, and a system voice can be offered. `--selftest` asserts the voice half of that.
 
