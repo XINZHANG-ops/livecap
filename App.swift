@@ -431,6 +431,58 @@ struct Main {
         }
         print("✓ LangPair + every offered language has a voice")
 
+        let speaker = Speaker()
+        speaker.interested = Lang.all
+        print("  voices: \(speaker.voiceDescription)")
+        assert(!speaker.voiceDescription.contains("—"), "every offered language needs a voice")
+        for (phrase, lang) in [("功能开关下个迭代上生产。", Lang.zh), ("Feature flag ships next sprint.", Lang.en)] {
+            // The synthesizer delivers its delegate callbacks on the main run
+            // loop, so this has to pump it rather than block on a semaphore.
+            let done = Box()
+            speaker.speak(phrase, lang: lang) { Task { @MainActor in done.value = true } }
+            guard pump(until: done, seconds: 15) else {
+                print("✗ speaker never finished \(lang.badge)")
+                exit(1)
+            }
+        }
+        print("✓ speaker (you should have heard both lines)")
+
+        // Switching the pair tears both tracks down and rebuilds them under a
+        // live microphone tap. Nothing else in the app does that, and the ways
+        // it can fail — a deadlock, a track that never reconnects, a stale
+        // translation session — all look identical from outside: captions
+        // simply stop. Worth exercising even though it takes a few seconds.
+        let engine = LiveCapEngine()
+        engine.speechEnabled = false
+        engine.refineEnabled = false
+        let ready = Box()
+        Task { await engine.start(); ready.value = true }
+        guard pump(until: ready, seconds: 60), engine.status == "listening" else {
+            print("✗ engine did not reach listening: \(engine.status)")
+            exit(1)
+        }
+        for next in [LangPair(a: .en, b: .de), LangPair.default] {
+            let done = Box()
+            let t = Date()
+            Task { await engine.setPair(next); done.value = true }
+            guard pump(until: done, seconds: 120) else {
+                print("✗ setPair(\(next.encoded)) never returned")
+                exit(1)
+            }
+            guard engine.pair == next, engine.status == "listening" else {
+                print("✗ setPair(\(next.encoded)) left pair=\(engine.pair.encoded) status=\(engine.status)")
+                exit(1)
+            }
+            print(String(format: "     · → %@ in %.1fs", next.encoded, Date().timeIntervalSince(t)))
+        }
+        assert(UserDefaults.standard.string(forKey: LiveCapEngine.pairKey) == LangPair.default.encoded,
+               "the chosen pair must survive a restart")
+        let stopped = Box()
+        Task { await engine.stop(); stopped.value = true }
+        _ = pump(until: stopped, seconds: 15)
+        print("✓ pair switch")
+
+
         let parsed = Refiner.readDotenv(Refiner.dotenvPath)
         assert(parsed["ANTHROPIC_AUTH_TOKEN"]?.isEmpty == false, "dotenv fallback must find a token")
         assert(parsed["GENAI_GATEWAY_BASE_URL"]?.hasPrefix("https://") == true, "dotenv fallback must find a gateway URL")
@@ -514,21 +566,6 @@ struct Main {
         print("     · → DE «\(deOut.prefix(50))…»")
         print("✓ prompt holds")
 
-        let speaker = Speaker()
-        speaker.interested = Lang.all
-        print("  voices: \(speaker.voiceDescription)")
-        assert(!speaker.voiceDescription.contains("—"), "every offered language needs a voice")
-        for (phrase, lang) in [("功能开关下个迭代上生产。", Lang.zh), ("Feature flag ships next sprint.", Lang.en)] {
-            // The synthesizer delivers its delegate callbacks on the main run
-            // loop, so this has to pump it rather than block on a semaphore.
-            let done = Box()
-            speaker.speak(phrase, lang: lang) { Task { @MainActor in done.value = true } }
-            guard pump(until: done, seconds: 15) else {
-                print("✗ speaker never finished \(lang.badge)")
-                exit(1)
-            }
-        }
-        print("✓ speaker (you should have heard both lines)")
         exit(0)
     }
 
