@@ -1,0 +1,32 @@
+#!/bin/bash
+# Start/stop LiveCap. Launching the bundle's binary from a shell rather than
+# `open`ing the app is deliberate: GUI apps do not inherit the shell
+# environment, and the LLM refinement layer reads its gateway credentials
+# from ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN.
+BIN="$(cd "$(dirname "$0")" && pwd)/LiveCap.app/Contents/MacOS/LiveCap"
+MATCH="LiveCap.app/Contents/MacOS/LiveCap"
+
+running() { pgrep -f "$MATCH" >/dev/null; }
+
+case "${1:-toggle}" in
+  stop)
+    running && { pkill -f "$MATCH"; echo "LiveCap stopped"; } || echo "LiveCap not running"
+    ;;
+  status)
+    running && echo "running (pid $(pgrep -f "$MATCH" | tr '\n' ' '))" || echo "stopped"
+    ;;
+  start|toggle)
+    if running; then
+      if [ "$1" = "start" ]; then echo "already running"; exit 0; fi
+      pkill -f "$MATCH"; echo "LiveCap stopped"
+    else
+      [ -x "$BIN" ] || { echo "not built — run ./build.sh first"; exit 1; }
+      [ -n "$ANTHROPIC_AUTH_TOKEN" ] || echo "note: no ANTHROPIC_AUTH_TOKEN in this shell, LLM refinement is off"
+      "$BIN" >/tmp/livecap.log 2>&1 &
+      echo "LiveCap started (pid $!)"
+    fi
+    ;;
+  *)
+    echo "usage: lc [start|stop|status|toggle]"; exit 1
+    ;;
+esac

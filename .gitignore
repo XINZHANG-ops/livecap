@@ -1,0 +1,5 @@
+livecap
+LiveCap.app/
+*.o
+.DS_Store
+/tmp/
