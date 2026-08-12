@@ -18,8 +18,8 @@ Persian/Farsi is **not** supported and cannot be added the same way — Apple sh
 - **Language detection** — non-Latin script is decisive when the pair spans scripts; between two Latin-script languages (English↔German) `NLLanguageRecognizer` judges each track's hypothesis, sticky when the evidence is thin
 - **On-device translation** — Apple `TranslationSession` for the fast path
 - **LLM refinement** — optional Gemini 2.5 Flash Lite via a gateway API for better quality; raced against the local path, first result wins
-- **Push to talk** — the mic tap is gated on the right ⌥ key, so nothing is transcribed unless you meant it
-- **VAD** — energy-based voice activity detection forces early finalization. Required for Chinese and German, whose endpointers will run a whole paragraph together
+- **Push to talk** — the mic tap is gated on the right ⌥ key, so nothing is transcribed unless you meant it, and the release marks the end of the sentence
+- **VAD** — energy-based voice activity detection, forcing early finalization by watching for silence. Superseded by push-to-talk and only active in continuous mode, where it is still required: the Chinese and German endpointers otherwise run a whole paragraph together. Guessing the end of a sentence from silence is also what duplicated words at the seam, which releasing a key does not do
 - **TTS** — `AVSpeechSynthesizer` reads each translated clause as it arrives
 
 ## Requirements
@@ -50,7 +50,11 @@ That compiles both Swift files, bundles `LiveCap.app`, and ad-hoc codesigns it. 
 
 A floating subtitle window appears near the bottom of your screen.
 
-**Push to talk** — hold the **right ⌥ Option** key while you speak; release when you are done. The microphone is shut the rest of the time, so room noise, typing and other people never reach the transcript. Releasing the key also commits the sentence immediately, which is faster than waiting for silence to be detected.
+**Push to talk** — hold the **right ⌥ Option** key while you speak; release when you are done. The microphone is shut the rest of the time, so room noise, typing and other people never reach the transcript.
+
+Releasing also ends the sentence at once instead of inferring it from silence. Measured at 118 ms from release to a finalized transcript, against seconds of waiting for the endpointer to make up its own mind. Translation then takes a further 400–900 ms before the voice starts, and that part is a floor: nothing can be translated until it has been heard.
+
+**Moving the window** — drag the ⤧ grip in the corner. Everything else stays click-through, so the captions never intercept a click meant for the app behind them. The position is remembered, and clamped back onto a visible screen if the display it was saved against is gone.
 
 The indicator in the corner of the caption window shows whether the mic is open. Turn the mode off from the menu bar if you would rather it listen continuously.
 
@@ -139,10 +143,11 @@ Measures per-result latency vs audio-end timestamp. Requires a 16 kHz mono WAV f
 say -v Anna -o /tmp/de.wav --data-format=LEI16@16000 "Wir müssen die neue Funktion in Produktion bringen."
 ```
 
-To exercise the whole engine rather than just the transcribers, replay through it:
+To exercise the whole engine rather than just the transcribers, replay through it. `--ptt` treats the recording as one press of the talk key, held throughout and released at the end, which is the only way to reach the push-to-talk path without a keyboard:
 
 ```bash
 LIVECAP_PAIR=en-de ./livecap --headless --replay /tmp/de.wav
+LIVECAP_TRACE=1 ./livecap --headless --ptt --replay /tmp/de.wav
 ```
 
 ## Troubleshooting
@@ -158,7 +163,9 @@ LIVECAP_PAIR=en-de ./livecap --headless --replay /tmp/de.wav
 sudo softwareupdate --install "Command Line Tools for Xcode 26.5-26.5"
 ```
 
-**Chinese or German endpointing is slow** — VAD is on by default (500 ms silence, RMS threshold 0.012) precisely because those endpointers will otherwise run a whole paragraph together. If you find it cuts you off mid-word, raise `silenceHold` or `silenceThreshold` in `LiveCapEngine`.
+**Chinese or German endpointing is slow** — use push-to-talk; releasing the key ends the sentence outright. In continuous mode this falls to VAD (500 ms silence, RMS threshold 0.012); if that cuts you off mid-word, raise `silenceHold` or `silenceThreshold` in `LiveCapEngine`.
+
+**The window is off-screen** — it clamps itself back onto a visible display at launch. `/tmp/livecap.log` records the frame it settled on. To reset the position outright: `defaults delete com.xinzhang.livecap livecap.panelOrigin`
 
 **Nothing is transcribed at all** — push-to-talk is on by default. Hold the right ⌥ key, or turn the mode off in the menu bar. `/tmp/livecap.log` says on startup whether it is armed and whether Accessibility was granted.
 

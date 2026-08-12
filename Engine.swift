@@ -118,6 +118,19 @@ func isSpeakable(_ s: String) -> Bool {
     s.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil || $0.properties.isIdeographic }
 }
 
+/// Whether two hypotheses say the same words.
+///
+/// A finalized result differs from the last preview of the same sentence by
+/// capitalisation and a closing mark even when not a word changed, and that is
+/// enough to make `==` say no. Same words means the same translation, which
+/// means a translation already computed can be reused.
+func sameWords(_ a: String, _ b: String) -> Bool {
+    func key(_ s: String) -> String {
+        s.lowercased().filter { !$0.isPunctuation && !$0.isWhitespace }
+    }
+    return !a.isEmpty && key(a) == key(b)
+}
+
 /// Marks that close a clause. Where a translation is cut into speakable
 /// chunks, and — at the head of an utterance — the leftover of the one before.
 let clauseTerminators: Set<Character> = ["。", "，", "！", "？", "；", "…", ".", ",", "!", "?", ";"]
@@ -278,8 +291,9 @@ actor Track {
                 do {
                     for try await r in seq {
                         if ProcessInfo.processInfo.environment["LIVECAP_TRACE"] != nil {
-                            print(String(format: "    [trace %@ %.3f] %@",
+                            print(String(format: "    [trace %@ %.3f]%@ %@",
                                          lang.code, Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000),
+                                         r.range.end <= r.resultsFinalizationTime ? " FINAL" : "",
                                          String(r.text.characters)))
                         }
                         let isFinal = r.range.end <= r.resultsFinalizationTime
@@ -608,6 +622,10 @@ final class LiveCapEngine: ObservableObject {
 
     /// Newest hypothesis from each track, for the current utterance only.
     private var latest: [String: String] = [:]
+    /// The most recent preview translation and the text it was made from, so a
+    /// committed utterance saying the same words can be voiced without
+    /// translating it a second time.
+    private var preview: (source: String, target: String) = ("", "")
     /// Audio time already committed, so the losing track's late final for the
     /// same utterance is dropped instead of becoming a second caption.
     private var committedThrough = -1.0
@@ -653,9 +671,21 @@ final class LiveCapEngine: ObservableObject {
                 let slices = try audioSlices(path: path, format: fmt)
                 status = "replaying \(path)"
                 Task {
+                    // The talk key, held for the length of the recording.
+                    self.setKeyHeld(true)
                     for slice in slices {
                         self.distribute(slice)
                         try? await Task.sleep(for: .milliseconds(100))
+                    }
+                    if ProcessInfo.processInfo.environment["LIVECAP_TRACE"] != nil {
+                        print(String(format: "    [release %.3f]", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 1000)))
+                    }
+                    // Released. Without this a recording of a language that
+                    // bundles paragraphs sits unfinalized forever — exactly what
+                    // a live speaker gets with no way to say they have finished.
+                    self.setKeyHeld(false)
+                    if !self.pushToTalk {
+                        for t in self.tracks.values { await t.finalizeNow() }
                     }
                 }
             } else {
@@ -774,7 +804,14 @@ final class LiveCapEngine: ObservableObject {
         fedSeconds += Double(buffer.frameLength) / buffer.format.sampleRate
         let tracks = Array(self.tracks.values)
         for t in tracks { t.feed(buffer) }
-        guard vadEnabled else { return }
+
+        // Retained, not retired: continuous mode still needs it, because the
+        // Chinese and German endpointers will otherwise run a whole paragraph
+        // together. Push-to-talk supersedes it outright — releasing the key
+        // says the sentence is over, where this can only infer it from silence,
+        // and inferring it wrongly mid-sentence is what duplicated words at the
+        // seam. Turn push-to-talk off in the menu to get it back.
+        guard vadEnabled, !pushToTalk else { return }
 
         if rms(buffer) >= silenceThreshold {
             speaking = true
@@ -871,6 +908,28 @@ final class LiveCapEngine: ObservableObject {
     /// equality check would reject the result once the caption had moved on.
     /// Both of those silently dropped every committed line, and with it the audio.
     private func commit(_ text: String, from lang: Lang) {
+        // The preview translated this very sentence while it was still being
+        // spoken, so when the words match there is nothing left to wait for and
+        // the audio starts on the same run loop tick the key came up. Refinement
+        // still runs and still corrects the caption; it just no longer gates
+        // the sound.
+        if ProcessInfo.processInfo.environment["LIVECAP_TRACE"] != nil {
+            print("    [reuse? hit=\(sameWords(preview.source, text) && !preview.target.isEmpty)] preview«\(preview.source)» final«\(text)»")
+        }
+        if sameWords(preview.source, text), !preview.target.isEmpty {
+            let line = Caption(source: text, target: preview.target, badge: lang.badge, final: true)
+            history.append(line)
+            if history.count > 40 { history.removeFirst(history.count - 40) }
+            markLatency(text)
+            speak(preview.target, in: pair.other(lang))
+            preview = ("", "")
+            spokenSource = ""
+            if refineEnabled, Refiner.shared != nil {
+                refine(id: line.id, source: text, from: lang, speakIt: false)
+            }
+            return
+        }
+
         Task { [weak self] in
             guard let self else { return }
 
@@ -913,6 +972,7 @@ final class LiveCapEngine: ObservableObject {
             guard let out = try? await session.translate(text), !Task.isCancelled else { return }
             guard let self, self.current.source == text else { return }
             self.current.target = out.targetText
+            self.preview = (text, out.targetText)
         }
     }
 

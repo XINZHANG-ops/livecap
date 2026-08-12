@@ -34,21 +34,54 @@ final class CaptionPanel: NSPanel {
             object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated { self?.reposition() }
             }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didMoveNotification,
+            object: self, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated { self?.rememberPosition() }
+            }
     }
 
     override var canBecomeKey: Bool { false }
+
+    static let originKey = "livecap.panelOrigin"
 
     func reposition() {
         guard let screen = NSScreen.main else { return }
         let area = screen.visibleFrame
         let width = min(1100, area.width * 0.7)
         let height: CGFloat = 190
-        setFrame(NSRect(x: area.midX - width / 2,
-                        y: area.minY + 60,
-                        width: width,
-                        height: height),
-                 display: true)
+
+        var origin = NSPoint(x: area.midX - width / 2, y: area.minY + 60)
+        if let saved = UserDefaults.standard.string(forKey: CaptionPanel.originKey) {
+            origin = NSPointFromString(saved)
+        }
+        // A position saved against a display that has since been unplugged, or
+        // one dragged almost off an edge, would otherwise be unreachable — and
+        // the window has no Dock icon to recover it from.
+        origin.x = min(max(origin.x, area.minX - width + 140), area.maxX - 140)
+        origin.y = min(max(origin.y, area.minY), area.maxY - height)
+        setFrame(NSRect(origin: origin, size: CGSize(width: width, height: height)), display: true)
     }
+
+    func rememberPosition() {
+        UserDefaults.standard.set(NSStringFromPoint(frame.origin), forKey: CaptionPanel.originKey)
+    }
+}
+
+/// A grip that drags the whole panel.
+///
+/// The captions themselves stay click-through — that is the point of a window
+/// that floats over a meeting — so the drag cannot live on the background the
+/// way `isMovableByWindowBackground` would want. Handing the event to
+/// `performDrag` gets edge snapping and multi-display handoff from the window
+/// server rather than reimplementing them against mouse deltas.
+struct WindowDragHandle: NSViewRepresentable {
+    final class Grip: NSView {
+        override func mouseDown(with event: NSEvent) { window?.performDrag(with: event) }
+        override func resetCursorRects() { addCursorRect(bounds, cursor: .openHand) }
+    }
+    func makeNSView(context: Context) -> NSView { Grip() }
+    func updateNSView(_ view: NSView, context: Context) {}
 }
 
 // MARK: - Caption view
@@ -56,6 +89,7 @@ final class CaptionPanel: NSPanel {
 struct CaptionView: View {
     @ObservedObject var engine: LiveCapEngine
     @State private var hoveringClose = false
+    @State private var hoveringGrip = false
 
     private var recent: [Caption] {
         Array(engine.history.suffix(2))
@@ -67,6 +101,12 @@ struct CaptionView: View {
             HStack(spacing: 8) {
                 if engine.pushToTalk { micLight }
                 pairSwitch
+                Image(systemName: "arrow.up.and.down.and.arrow.left.and.right")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(.white.opacity(hoveringGrip ? 0.9 : 0.3))
+                    .overlay(WindowDragHandle())
+                    .onHover { hoveringGrip = $0 }
+                    .help("Drag to move")
                 Button {
                     NSApplication.shared.terminate(nil)
                 } label: {
@@ -303,6 +343,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let panel = CaptionPanel(content: host)
         panel.orderFrontRegardless()
         self.panel = panel
+        log("panel at \(NSStringFromRect(panel.frame))")
         Task { await engine.start() }
 
         let ptt = PushToTalk { [weak self] held in self?.engine.setKeyHeld(held) }
@@ -533,6 +574,15 @@ struct Main {
         assert(trimLeadingTerminators("") == "" && trimLeadingTerminators("。。。") == "")
         print("✓ trimLeadingTerminators")
 
+        // Finalizing re-cases the sentence and adds the closing mark, so the
+        // preview of the very same words never compares equal on the nose.
+        assert(sameWords("how are you", "How are you?"))
+        assert(sameWords("我们下个迭代要上线", "我们下个迭代要上线。"))
+        assert(sameWords("roll it back, now", "Roll it back now."))
+        assert(!sameWords("check the dashboard", "check the dashboard for errors"))
+        assert(!sameWords("", ""), "nothing said is not a match to reuse")
+        print("✓ sameWords")
+
         // Each case is (spoken language, what the a-track emitted, what the
         // b-track emitted). The cross-script strings are verbatim transcriber
         // output captured while benchmarking; the rest follow the same shape,
@@ -741,8 +791,9 @@ struct Main {
         engine.refineEnabled = !CommandLine.arguments.contains("--no-refine")
         engine.speechEnabled = !CommandLine.arguments.contains("--no-speak")
         // Nothing here watches the keyboard, so leaving push-to-talk on would
-        // hold the tap shut for the whole run.
-        engine.pushToTalk = false
+        // hold the tap shut for the whole run. `--ptt` opts back in for replay,
+        // where the recording itself stands in for the key being held.
+        engine.pushToTalk = CommandLine.arguments.contains("--ptt")
 
         Task { @MainActor in
             await engine.start(replaying: path)
