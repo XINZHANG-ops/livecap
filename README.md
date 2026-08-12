@@ -1,15 +1,24 @@
 # LiveCap
 
-Real-time bilingual speech translation for macOS. Speak English → see and hear Chinese. Speak Chinese → see and hear English. Automatic language detection, no manual switching.
+Real-time two-way speech translation for macOS. Pick any two languages; speak either one and see and hear the other. Direction is detected per utterance — you never switch manually mid-conversation.
 
 A floating subtitle window sits over all your apps — like Google Meet captions, but translating across languages live.
 
+## Languages
+
+English · 中文 · Deutsch · Español · Français · 日本語 · 한국어
+
+Any pair of the seven. These are the languages where macOS 26 has all three pieces on-device: a transcriber, a translation model, and a system voice. Click the badge on the caption window to change the pair.
+
+Persian/Farsi is **not** supported and cannot be added the same way — Apple ships no transcriber locale, no translation model, and no voice for it. It would need a cloud transcriber and a cloud synthesizer, i.e. a second pipeline.
+
 ## How it works
 
-- **On-device STT** — Apple `SpeechTranscriber` (macOS 26+), two parallel tracks (EN + ZH), streaming partial results
+- **On-device STT** — Apple `SpeechTranscriber` (macOS 26+), one track per language running in parallel, streaming partial results
+- **Language detection** — non-Latin script is decisive when the pair spans scripts; between two Latin-script languages (English↔German) `NLLanguageRecognizer` judges each track's hypothesis, sticky when the evidence is thin
 - **On-device translation** — Apple `TranslationSession` for the fast path
 - **LLM refinement** — optional Gemini 2.5 Flash Lite via a gateway API for better quality; raced against the local path, first result wins
-- **VAD** — energy-based voice activity detection forces early finalization for Chinese (Apple's ZH endpointer is slow)
+- **VAD** — energy-based voice activity detection forces early finalization. Required for Chinese and German, whose endpointers will run a whole paragraph together
 - **TTS** — `AVSpeechSynthesizer` reads each translated clause as it arrives
 
 ## Requirements
@@ -38,7 +47,17 @@ That compiles both Swift files, bundles `LiveCap.app`, and ad-hoc codesigns it. 
 ./lc status
 ```
 
-A floating subtitle window appears in the top-right of your screen with an ✕ close button.
+A floating subtitle window appears near the bottom of your screen.
+
+**Switching languages** — click either badge in the corner of the caption window (`EN ⇄ 中`) and pick a language for that side. The choice is remembered across restarts. The same menu is in the menu bar icon.
+
+The first time you pick a language, its speech model downloads (about 30 seconds, a few hundred MB); the caption says so while it works. After that it is local and offline.
+
+You can also set the pair at launch:
+
+```bash
+LIVECAP_PAIR=en-de ./lc start
+```
 
 Logs go to `/tmp/livecap.log`.
 
@@ -70,12 +89,14 @@ The app defaults to the `gemini-2.5-flash-lite` model. Change `Refiner.model` in
 Microphone ──► AVAudioEngine tap
                     │
           ┌─────────┴──────────┐
-     EN SpeechTrack      ZH SpeechTrack     ← run in parallel
+    SpeechTrack(a)       SpeechTrack(b)      ← one per language, in parallel
           │                    │
           └─────────┬──────────┘
                     │  volatile (streaming preview)
                     │  final   (committed utterance)
                     ▼
+             pickLanguage()                  ← which track heard it right
+                    │
              LiveCapEngine
                     │
           ┌─────────┴──────────┐
@@ -86,7 +107,7 @@ Microphone ──► AVAudioEngine tap
                CaptionPanel (UI)
 ```
 
-Language is detected automatically: whichever track produces ideographic characters wins for that utterance.
+Both tracks transcribe every utterance; the one whose language is wrong emits phonetic nonsense (fed English, the Chinese transcriber produces `W should rolut`). `pickLanguage` decides which one to believe, before the caption is drawn.
 
 ## Self-test
 
@@ -94,15 +115,26 @@ Language is detected automatically: whichever track produces ideographic charact
 ./livecap --selftest
 ```
 
-Runs confidence scoring, language detection, dotenv parsing, LLM round-trip, streaming clause splitting, and adversarial prompt-injection tests.
+Runs confidence scoring, script counting, language detection against real captured transcriber output, pair encoding, voice availability, dotenv parsing, LLM round-trip, streaming clause splitting, and adversarial prompt-injection tests. The LLM sections need gateway credentials; everything else runs offline.
 
 ## Benchmark
 
 ```bash
 ./livecap --bench path/to/audio.wav
+LIVECAP_PAIR=en-de ./livecap --bench path/to/audio.wav
 ```
 
-Measures per-result latency vs audio-end timestamp. Requires a 16 kHz mono WAV file.
+Measures per-result latency vs audio-end timestamp. Requires a 16 kHz mono WAV file. `say` makes a usable one:
+
+```bash
+say -v Anna -o /tmp/de.wav --data-format=LEI16@16000 "Wir müssen die neue Funktion in Produktion bringen."
+```
+
+To exercise the whole engine rather than just the transcribers, replay through it:
+
+```bash
+LIVECAP_PAIR=en-de ./livecap --headless --replay /tmp/de.wav
+```
 
 ## Troubleshooting
 
@@ -117,7 +149,9 @@ Measures per-result latency vs audio-end timestamp. Requires a 16 kHz mono WAV f
 sudo softwareupdate --install "Command Line Tools for Xcode 26.5-26.5"
 ```
 
-**Chinese endpointing is slow** — VAD is on by default (500 ms silence, RMS threshold 0.012). If you find it cuts too aggressively, adjust the constants at the top of `LiveCapEngine.distribute()` in `Engine.swift`.
+**Chinese or German endpointing is slow** — VAD is on by default (500 ms silence, RMS threshold 0.012) precisely because those endpointers will otherwise run a whole paragraph together. If you find it cuts you off mid-word, raise `silenceHold` or `silenceThreshold` in `LiveCapEngine`.
+
+**A language is missing from the menu** — only languages with a transcriber, a translation model, and a system voice can be offered. `--selftest` asserts the voice half of that.
 
 ## License
 

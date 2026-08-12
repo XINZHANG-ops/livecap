@@ -3,23 +3,84 @@ import AVFoundation
 import Speech
 import Translation
 import CoreMedia
+import NaturalLanguage
 
 // MARK: - Config
 
-struct Lang {
-    let code: String        // "en" / "zh"
-    let badge: String       // shown in the caption
-    let locale: Locale      // transcription locale
-    let translation: Locale.Language
+struct Lang: Sendable, Hashable, Identifiable {
+    /// Writing system, only as fine-grained as language identification needs.
+    /// Two languages sharing a script cannot be told apart by looking at
+    /// characters, which is what decides how they are discriminated.
+    enum Script: Sendable { case latin, han, kana, hangul }
 
-    static let en = Lang(code: "en", badge: "EN",
-                         locale: Locale(identifier: "en-US"),
-                         translation: Locale(identifier: "en").language)
-    static let zh = Lang(code: "zh", badge: "中",
-                         locale: Locale(identifier: "zh-CN"),
-                         translation: Locale(identifier: "zh-Hans").language)
+    let code: String                 // "en", "zh", "de"
+    let badge: String                // shown on the caption
+    let label: String                // shown in the language menu
+    let name: String                 // English name, for the translation prompt
+    let locale: Locale               // transcription locale
+    let translation: Locale.Language // on-device translation
+    let nlCode: String               // NLLanguage identifier
+    let voicePrefix: String          // AVSpeechSynthesisVoice.language prefix
+    let script: Script
 
-    var other: Lang { code == "en" ? .zh : .en }
+    var id: String { code }
+    var nl: NLLanguage { NLLanguage(nlCode) }
+
+    static let en = Lang(code: "en", badge: "EN", label: "English", name: "English",
+                         locale: Locale(identifier: "en-US"), translation: Locale(identifier: "en").language,
+                         nlCode: "en", voicePrefix: "en-US", script: .latin)
+    static let zh = Lang(code: "zh", badge: "中", label: "中文", name: "Simplified Chinese",
+                         locale: Locale(identifier: "zh-CN"), translation: Locale(identifier: "zh-Hans").language,
+                         nlCode: "zh-Hans", voicePrefix: "zh-CN", script: .han)
+    static let de = Lang(code: "de", badge: "DE", label: "Deutsch", name: "German",
+                         locale: Locale(identifier: "de-DE"), translation: Locale(identifier: "de").language,
+                         nlCode: "de", voicePrefix: "de-DE", script: .latin)
+    static let es = Lang(code: "es", badge: "ES", label: "Español", name: "Spanish",
+                         locale: Locale(identifier: "es-ES"), translation: Locale(identifier: "es").language,
+                         nlCode: "es", voicePrefix: "es-ES", script: .latin)
+    static let fr = Lang(code: "fr", badge: "FR", label: "Français", name: "French",
+                         locale: Locale(identifier: "fr-FR"), translation: Locale(identifier: "fr").language,
+                         nlCode: "fr", voicePrefix: "fr-FR", script: .latin)
+    static let ja = Lang(code: "ja", badge: "日", label: "日本語", name: "Japanese",
+                         locale: Locale(identifier: "ja-JP"), translation: Locale(identifier: "ja").language,
+                         nlCode: "ja", voicePrefix: "ja-JP", script: .kana)
+    static let ko = Lang(code: "ko", badge: "한", label: "한국어", name: "Korean",
+                         locale: Locale(identifier: "ko-KR"), translation: Locale(identifier: "ko").language,
+                         nlCode: "ko", voicePrefix: "ko-KR", script: .hangul)
+
+    /// Every language with all three legs present on macOS 26: an on-device
+    /// transcriber locale, a translation pair, and at least one system voice.
+    /// Persian is absent from all three and cannot be added here; it would need
+    /// a cloud transcriber and a cloud synthesizer, not another row.
+    static let all: [Lang] = [en, zh, de, es, fr, ja, ko]
+
+    static func named(_ code: String) -> Lang? { all.first { $0.code == code } }
+}
+
+/// The two languages currently being translated between. Direction is decided
+/// per utterance by listening, so a pair is unordered as far as the engine is
+/// concerned; `a` and `b` only fix which side of the switch each one sits on.
+struct LangPair: Sendable, Equatable {
+    let a: Lang
+    let b: Lang
+
+    static let `default` = LangPair(a: .en, b: .zh)
+
+    var both: [Lang] { [a, b] }
+    func other(_ lang: Lang) -> Lang { lang.code == a.code ? b : a }
+    func contains(_ lang: Lang) -> Bool { lang.code == a.code || lang.code == b.code }
+
+    var encoded: String { "\(a.code)-\(b.code)" }
+
+    static func decode(_ s: String) -> LangPair? {
+        let parts = s.split(separator: "-")
+        guard parts.count == 2,
+              let a = Lang.named(String(parts[0])),
+              let b = Lang.named(String(parts[1])),
+              a.code != b.code
+        else { return nil }
+        return LangPair(a: a, b: b)
+    }
 }
 
 /// One line of caption: what was heard, and what it became.
@@ -57,16 +118,77 @@ func isSpeakable(_ s: String) -> Bool {
     s.unicodeScalars.contains { $0.properties.isAlphabetic || $0.properties.numericType != nil || $0.properties.isIdeographic }
 }
 
-/// Ideographs in a string.
+// MARK: - Language identification
+//
+// Both tracks transcribe every utterance and the wrong one produces phonetic
+// nonsense — fed English, the Chinese transcriber emits "W should rolut". The
+// job is to say which track heard it right, before the caption goes on screen.
+// Confidence would be the obvious signal but it is only attached to final
+// results, which arrive a second after the talking stopped, far too late.
+//
+// Two signals do the work, in order of how much they can be trusted:
+//
+//   1. Script. A non-Latin character is proof: the Latin-script track cannot
+//      produce one by mishearing. Decisive whenever the pair spans scripts.
+//   2. Statistics. Between two Latin-script languages nothing can be counted,
+//      so NLLanguageRecognizer judges each hypothesis against both candidates.
+//      Measured 8/9 on real transcriber output, the miss being a word that is
+//      genuinely a word in both languages — which stickiness then covers.
+
+/// Characters written in a script that only `lang` uses.
 ///
-/// This is the language discriminator. Confidence would be the obvious choice
-/// but it is only attached to final results, which arrive a second after the
-/// user stopped talking — far too late to label a caption that is already on
-/// screen. What separates the two tracks immediately is script: fed English,
-/// the Chinese transcriber emits pinyin-ish Latin ("W should rolut") and no
-/// ideographs at all, while fed Chinese it emits them from the first word.
-func hanCount(_ s: String) -> Int {
-    s.unicodeScalars.reduce(0) { $1.properties.isIdeographic ? $0 + 1 : $0 }
+/// Zero for Latin-script languages, deliberately. Latin text is not evidence
+/// for a Latin language, because whichever track is wrong emits Latin too; only
+/// a script the other side cannot produce identifies a track positively.
+func exclusiveScriptCount(_ text: String, of lang: Lang) -> Int {
+    func count(_ pred: (Unicode.Scalar) -> Bool) -> Int {
+        text.unicodeScalars.reduce(0) { pred($1) ? $0 + 1 : $0 }
+    }
+    switch lang.script {
+    case .latin:  return 0
+    case .han:    return count { $0.properties.isIdeographic }
+    case .kana:   return count { (0x3040...0x30FF).contains(Int($0.value)) }
+    case .hangul: return count { (0xAC00...0xD7AF).contains(Int($0.value)) || (0x1100...0x11FF).contains(Int($0.value)) }
+    }
+}
+
+/// How much more this text looks like `own` than like `other`, in −1…1.
+func languageMargin(_ text: String, own: Lang, other: Lang) -> Double {
+    guard isSpeakable(text) else { return 0 }
+    let r = NLLanguageRecognizer()
+    r.languageConstraints = [own.nl, other.nl]
+    r.processString(text)
+    let h = r.languageHypotheses(withMaximum: 2)
+    return (h[own.nl] ?? 0) - (h[other.nl] ?? 0)
+}
+
+/// Which track of `pair` is hearing the language actually being spoken.
+///
+/// `previous` is returned whenever the evidence is thin, because a two-word
+/// hypothesis is genuinely ambiguous and flipping a caption's language
+/// mid-sentence reads as a bug even when it later corrects itself.
+func pickLanguage(_ hypotheses: [String: String], pair: LangPair, previous: Lang) -> Lang {
+    let ta = hypotheses[pair.a.code] ?? ""
+    let tb = hypotheses[pair.b.code] ?? ""
+    if ta.isEmpty, tb.isEmpty { return previous }
+    if ta.isEmpty { return pair.b }
+    if tb.isEmpty { return pair.a }
+
+    // Two ideographs is enough, and a code-switched sentence rightly lands on
+    // the ideographic side: its embedded English survives translation better
+    // than romanised Chinese would.
+    let ea = exclusiveScriptCount(ta, of: pair.a)
+    let eb = exclusiveScriptCount(tb, of: pair.b)
+    if ea >= 2, eb < 2 { return pair.a }
+    if eb >= 2, ea < 2 { return pair.b }
+
+    let ma = languageMargin(ta, own: pair.a, other: pair.b)
+    let mb = languageMargin(tb, own: pair.b, other: pair.a)
+    // Neither hypothesis convincingly claims its own language, or they claim it
+    // equally hard — in both cases the last utterance is the better guess.
+    if max(ma, mb) < 0.5 { return previous }
+    if abs(ma - mb) < 0.15 { return previous }
+    return ma > mb ? pair.a : pair.b
 }
 
 /// Normalised RMS of a 16-bit buffer, 0…1.
@@ -242,21 +364,22 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     private var pending = 0
     private var closed = false
     private var voices: [String: AVSpeechSynthesisVoice] = [:]
+    /// Which languages `voiceDescription` reports on — the active pair.
+    var interested: [Lang] = LangPair.default.both
 
     var rate: Float = 0.52
 
     override init() {
         super.init()
         synth.delegate = self
-        for lang in [Lang.en, Lang.zh] {
+        for lang in Lang.all {
             voices[lang.code] = Speaker.bestVoice(for: lang)
         }
     }
 
     private static func bestVoice(for lang: Lang) -> AVSpeechSynthesisVoice? {
-        let prefix = lang.code == "en" ? "en-US" : "zh-CN"
         let candidates = AVSpeechSynthesisVoice.speechVoices()
-            .filter { $0.language.hasPrefix(prefix) }
+            .filter { $0.language.hasPrefix(lang.voicePrefix) }
         // Novelty voices (Bells, Zarvox, Bubbles…) live alongside the real ones
         // and are unusable for captions, so prefer the standard voice families.
         let usable = candidates.filter {
@@ -268,7 +391,7 @@ final class Speaker: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     var voiceDescription: String {
-        [Lang.en, Lang.zh]
+        interested
             .map { "\($0.badge)=\(voices[$0.code]?.name ?? "—")" }
             .joined(separator: " ")
     }
@@ -380,6 +503,17 @@ func audioSlices(path: String, format: AVAudioFormat) throws -> [AVAudioPCMBuffe
         slices.append(chunk)
         offset += n
     }
+
+    // A microphone keeps delivering silence after the talking stops, and that
+    // silence is what VAD watches to force the endpointer closed. A file that
+    // simply runs out never triggers it, so the languages that bundle a whole
+    // paragraph — Chinese, German — would never finalize under replay at all.
+    for _ in 0..<15 {
+        guard let quiet = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: sliceFrames) else { break }
+        quiet.frameLength = sliceFrames
+        memset(quiet.int16ChannelData![0], 0, Int(sliceFrames) * bytesPerFrame)
+        slices.append(quiet)
+    }
     return slices
 }
 
@@ -409,10 +543,23 @@ final class LiveCapEngine: ObservableObject {
     /// word in English and rescues the Chinese direction outright.
     @Published var vadEnabled = ProcessInfo.processInfo.environment["LIVECAP_NOVAD"] == nil
 
+    /// The two languages in play. Changing it rebuilds the tracks in place;
+    /// see `setPair`.
+    @Published private(set) var pair: LangPair = {
+        let stored = UserDefaults.standard.string(forKey: LiveCapEngine.pairKey)
+        let env = ProcessInfo.processInfo.environment["LIVECAP_PAIR"]
+        return LangPair.decode(env ?? "") ?? LangPair.decode(stored ?? "") ?? .default
+    }()
+    /// Set while models are downloading, so the caption can say so instead of
+    /// looking dead. A locale is a few hundred megabytes on first use.
+    @Published private(set) var installing: String?
+    static let pairKey = "livecap.pair"
+
     let speaker = Speaker()
 
     private var tracks: [String: Track] = [:]
     private var mic: Microphone?
+    private var micFormat: AVAudioFormat?
     private var sessions: [String: TranslationSession] = [:]
     /// A second set for committed lines. A session translates serially, and the
     /// volatile caption keeps one busy about once a second, so sharing made every
@@ -436,7 +583,7 @@ final class LiveCapEngine: ObservableObject {
     private var speaking = false
     /// Source text already voiced from the preview, so the commit does not repeat it.
     private var spokenSource = ""
-    private var currentLang = Lang.en
+    private lazy var currentLang = pair.a
     private var fedSeconds = 0.0
     /// Off: saying the preview saves ~0.7 s but it is a truncated sentence.
     @Published var speakOnPause = ProcessInfo.processInfo.environment["LIVECAP_PAUSESPEAK"] != nil
@@ -460,48 +607,19 @@ final class LiveCapEngine: ObservableObject {
                 status = "麦克风或语音识别权限被拒绝"
                 return
             }
-            // Auto-detection needs both models resident; pinning one language
-            // frees the neural engine and measurably speeds up translation.
-            let wanted: [Lang]
-            switch ProcessInfo.processInfo.environment["LIVECAP_LANG"] {
-            case "en": wanted = [.en]
-            case "zh": wanted = [.zh]
-            default: wanted = [.en, .zh]
-            }
-            for lang in wanted {
-                _ = try? await AssetInventory.reserve(locale: lang.locale)
-                let t = try await Track(lang: lang)
-                tracks[lang.code] = t
-            }
-            for map in [\.sessions, \.commitSessions] as [ReferenceWritableKeyPath<LiveCapEngine, [String: TranslationSession]>] {
-                self[keyPath: map]["en"] = TranslationSession(installedSource: Lang.en.translation,
-                                                              target: Lang.zh.translation)
-                self[keyPath: map]["zh"] = TranslationSession(installedSource: Lang.zh.translation,
-                                                              target: Lang.en.translation)
-            }
-
-            guard let fmt = await tracks.values.first?.audioFormat else {
-                status = "拿不到兼容音频格式"
-                return
-            }
-            let all = Array(tracks.values)
-            for t in all { consume(t) }
+            guard let fmt = try await buildTracks() else { return }
 
             if let path {
                 let slices = try audioSlices(path: path, format: fmt)
                 status = "replaying \(path)"
                 Task {
                     for slice in slices {
-                        self.distribute(slice, to: all)
+                        self.distribute(slice)
                         try? await Task.sleep(for: .milliseconds(100))
                     }
                 }
             } else {
-                let mic = Microphone(target: fmt) { [weak self] buf in
-                    Task { @MainActor in self?.distribute(buf, to: all) }
-                }
-                try mic.start()
-                self.mic = mic
+                try startMic(format: fmt)
                 status = "listening"
             }
         } catch {
@@ -509,11 +627,111 @@ final class LiveCapEngine: ObservableObject {
         }
     }
 
+    /// Switches which two languages are in play, rebuilding the tracks and
+    /// translation sessions around the running microphone.
+    func setPair(_ next: LangPair) async {
+        guard next != pair else { return }
+        UserDefaults.standard.set(next.encoded, forKey: LiveCapEngine.pairKey)
+        pair = next
+
+        await teardownTracks()
+        current = Caption(source: "", target: "", badge: "…", final: false)
+        latest.removeAll()
+        currentLang = next.a
+        lastSourceTranslated = ""
+        committedThrough = -1.0
+
+        do {
+            guard let fmt = try await buildTracks() else { return }
+            // Every installed locale has offered 16 kHz mono so far, but a
+            // mismatch would silently feed the analyzer garbage, so re-tap
+            // rather than trust it.
+            if mic != nil, micFormat?.isEqual(fmt) != true {
+                mic?.stop()
+                mic = nil
+                try startMic(format: fmt)
+            }
+            status = "listening"
+        } catch {
+            status = "切换失败: \(error.localizedDescription)"
+        }
+    }
+
+    /// Creates a transcriber per language in the pair, downloading any model
+    /// that is not on the machine yet, and returns the shared audio format.
+    private func buildTracks() async throws -> AVAudioFormat? {
+        // Auto-detection needs both models resident; pinning one language
+        // frees the neural engine and measurably speeds up translation.
+        let pinned = ProcessInfo.processInfo.environment["LIVECAP_LANG"].flatMap(Lang.named)
+        let wanted = pinned.map { [$0] } ?? pair.both
+
+        for lang in wanted {
+            try await install(lang)
+            _ = try? await AssetInventory.reserve(locale: lang.locale)
+            tracks[lang.code] = try await Track(lang: lang)
+        }
+        installing = nil
+
+        // A session is one direction, so each language gets one pointed at the
+        // other side of the pair.
+        for map in [\.sessions, \.commitSessions] as [ReferenceWritableKeyPath<LiveCapEngine, [String: TranslationSession]>] {
+            self[keyPath: map] = [:]
+            for lang in wanted where pair.contains(lang) {
+                self[keyPath: map][lang.code] = TranslationSession(
+                    installedSource: lang.translation, target: pair.other(lang).translation)
+            }
+        }
+        speaker.interested = pair.both
+
+        guard let fmt = await tracks.values.first?.audioFormat else {
+            status = "拿不到兼容音频格式"
+            return nil
+        }
+        for t in tracks.values { consume(t) }
+        return fmt
+    }
+
+    /// Downloads a transcription model if it is missing. Nothing works without
+    /// it: an uninstalled locale reports no compatible audio formats at all,
+    /// so this cannot be left to happen lazily in the background.
+    private func install(_ lang: Lang) async throws {
+        let installed = await SpeechTranscriber.installedLocales
+        guard !installed.contains(where: { $0.identifier(.bcp47) == lang.locale.identifier(.bcp47) }) else { return }
+        installing = lang.label
+        status = "正在下载 \(lang.label) 语音模型…"
+        let probe = SpeechTranscriber(locale: lang.locale, preset: .progressiveTranscription)
+        if let request = try await AssetInventory.assetInstallationRequest(supporting: [probe]) {
+            try await request.downloadAndInstall()
+        }
+    }
+
+    private func teardownTracks() async {
+        for t in tracks.values { await t.stop() }
+        tracks.removeAll()
+        sessions.removeAll()
+        commitSessions.removeAll()
+        // Reservations are capped at five, so a few switches would exhaust
+        // them and every later language would fail to load.
+        for locale in await AssetInventory.reservedLocales {
+            await AssetInventory.release(reservedLocale: locale)
+        }
+    }
+
+    private func startMic(format: AVAudioFormat) throws {
+        let mic = Microphone(target: format) { [weak self] buf in
+            Task { @MainActor in self?.distribute(buf) }
+        }
+        try mic.start()
+        self.mic = mic
+        self.micFormat = format
+    }
+
     /// Feeds every track and watches the level, so a pause can force the final
     /// out early. Both the microphone and file replay go through here.
-    private func distribute(_ buffer: AVAudioPCMBuffer, to tracks: [Track]) {
+    private func distribute(_ buffer: AVAudioPCMBuffer) {
         if audioClockStart == nil { audioClockStart = Date() }
         fedSeconds += Double(buffer.frameLength) / buffer.format.sampleRate
+        let tracks = Array(self.tracks.values)
         for t in tracks { t.feed(buffer) }
         guard vadEnabled else { return }
 
@@ -544,7 +762,7 @@ final class LiveCapEngine: ObservableObject {
             lastFinalWait = 0
             print(String(format: "\r\u{1B}[K%@ ⏸ %@   [停顿→出声 %.0f ms]",
                          currentLang.badge, current.target, silenceHold * 1000))
-            speak(current.target, in: currentLang.other)
+            speak(current.target, in: pair.other(currentLang))
         }
 
         for t in tracks {
@@ -580,13 +798,12 @@ final class LiveCapEngine: ObservableObject {
             latest.removeAll()
             freshUtterance = false
         }
+        // A result from a track that was torn down by a language switch still
+        // in flight belongs to the old pair and must not reach the caption.
+        guard pair.contains(r.lang) else { return }
         latest[r.lang.code] = text
 
-        // Two ideographs is enough: the Chinese track produces none at all on
-        // English speech, so this does not need a ratio or a tie-break. A
-        // code-switched sentence lands on Chinese, which is the right call —
-        // its embedded English survives translation better than the other way.
-        let winner = hanCount(latest[Lang.zh.code] ?? "") >= 2 ? Lang.zh : Lang.en
+        let winner = pickLanguage(latest, pair: pair, previous: currentLang)
         guard r.lang.code == winner.code else { return }
 
         if r.final {
@@ -630,7 +847,7 @@ final class LiveCapEngine: ObservableObject {
                 || (!self.spokenSource.isEmpty && text.hasPrefix(self.spokenSource))
             let refining = self.refineEnabled && Refiner.shared != nil
             if !alreadyVoiced, !refining || !self.speakRefined {
-                self.speak(local, in: lang.other)
+                self.speak(local, in: self.pair.other(lang))
             }
             self.spokenSource = ""
             if refining {
@@ -699,7 +916,6 @@ final class LiveCapEngine: ObservableObject {
         let id = line.id
 
         var full = ""
-        var opened = false
         var voicing = false
 
         // Apple's on-device translator wins on short sentences, the gateway wins
@@ -717,17 +933,16 @@ final class LiveCapEngine: ObservableObject {
             if let i = self.history.firstIndex(where: { $0.id == id }), self.history[i].target.isEmpty {
                 self.history[i].target = out
             }
-            self.speak(out, in: lang.other)
+            self.speak(out, in: self.pair.other(lang))
         }
         defer { localRace.cancel(); local.cancel() }
 
-        for await clause in refiner.stream(text, from: lang) {
+        for await clause in refiner.stream(text, to: pair.other(lang)) {
             full += clause
             if let i = history.firstIndex(where: { $0.id == id }) {
                 history[i].target = full
                 history[i].refined = true
             }
-            opened = true
             guard speechEnabled, !audioStarted || voicing else { continue }
             if !voicing {
                 voicing = true
@@ -741,7 +956,7 @@ final class LiveCapEngine: ObservableObject {
                     }
                 }
             }
-            speaker.enqueue(clause, lang: lang.other)
+            speaker.enqueue(clause, lang: pair.other(lang))
         }
         if voicing { speaker.endQueue() }
 
@@ -758,8 +973,9 @@ final class LiveCapEngine: ObservableObject {
     /// shifts every index out from under an in-flight refinement.
     private func refine(id: UUID, source: String, from lang: Lang, speakIt: Bool) {
         guard let refiner = Refiner.shared else { return }
+        let target = pair.other(lang)
         Task { [weak self] in
-            let better = await refiner.translate(source, from: lang)
+            let better = await refiner.translate(source, to: target)
             guard let self, let i = self.history.firstIndex(where: { $0.id == id }) else { return }
             if let better {
                 self.history[i].target = better
@@ -767,7 +983,7 @@ final class LiveCapEngine: ObservableObject {
             }
             if speakIt {
                 // Speaks either way: a failed refine still owes the user the audio.
-                self.speak(self.history[i].target, in: lang.other)
+                self.speak(self.history[i].target, in: self.pair.other(lang))
             }
         }
     }
@@ -850,13 +1066,13 @@ actor Refiner {
     /// Time-to-first-token on a flash-lite model is roughly half its total, so
     /// speaking clause by clause starts the audio in about 0.5 s instead of
     /// waiting ~0.9 s for the whole sentence to land.
-    nonisolated func stream(_ text: String, from lang: Lang) -> AsyncStream<String> {
+    nonisolated func stream(_ text: String, to target: Lang) -> AsyncStream<String> {
         AsyncStream { cont in
             Task {
                 // Nothing pronounceable means nothing to translate, and an empty
                 // prompt is exactly what makes the model start a conversation.
                 guard isSpeakable(text) else { cont.finish(); return }
-                var req = await self.request(text, from: lang, stream: true)
+                var req = await self.request(text, to: target, stream: true)
                 var buffer = ""
                 var emitted = ""
                 defer { cont.finish() }
@@ -913,8 +1129,8 @@ actor Refiner {
         return nil
     }
 
-    private func request(_ text: String, from lang: Lang, stream: Bool) -> URLRequest {
-        let targetName = lang.code == "en" ? "Simplified Chinese" : "English"
+    private func request(_ text: String, to target: Lang, stream: Bool) -> URLRequest {
+        let targetName = target.name
         // The instruction lives in the system turn and the transcript is the
         // whole user turn, tagged. Putting both in one user message made the
         // model answer the request instead of performing it — an empty or noisy
@@ -948,9 +1164,9 @@ actor Refiner {
         return req
     }
 
-    func translate(_ text: String, from lang: Lang) async -> String? {
+    func translate(_ text: String, to target: Lang) async -> String? {
         guard isSpeakable(text) else { return nil }
-        let req = request(text, from: lang, stream: false)
+        let req = request(text, to: target, stream: false)
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
